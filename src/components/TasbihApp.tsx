@@ -112,12 +112,16 @@ export default function TasbihApp() {
   const totalCountRef = useRef<number>(0);
   const flushingRef = useRef<boolean>(false);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapSyncAtRef = useRef<number>(0);
+  const backoffMsRef = useRef<number>(0);
   const floatIdRef = useRef<number>(0);
 
-  const applyServerState = useCallback((data: ApiState) => {
+  const applyServerState = useCallback((data: ApiState, includePersonal = true) => {
     const pending = pendingTapsRef.current;
     // Never allow counts to regress or reset to zero
-    const nextPersonal = Math.max(personalCountRef.current, data.personalCount + pending);
+    const nextPersonal = includePersonal
+      ? Math.max(personalCountRef.current, data.personalCount + pending)
+      : personalCountRef.current;
     const nextTotal = Math.max(data.totalCount + pending, nextPersonal);
 
     personalCountRef.current = nextPersonal;
@@ -159,10 +163,13 @@ export default function TasbihApp() {
         const data = (await response.json()) as ApiState;
         pendingTapsRef.current = Math.max(0, pendingTapsRef.current - batch);
         writeStoredInt(STORAGE_KEYS.pendingTaps, pendingTapsRef.current);
-        applyServerState(data);
+        lastTapSyncAtRef.current = Date.now();
+        backoffMsRef.current = 0;
+        applyServerState(data, true);
       }
     } catch {
       setIsOnline(false);
+      backoffMsRef.current = Math.min(15000, Math.max(2000, backoffMsRef.current * 2));
     } finally {
       flushingRef.current = false;
       setIsSyncing(false);
@@ -179,28 +186,32 @@ export default function TasbihApp() {
         void flushPendingTaps();
         return;
       }
+      const delay = backoffMsRef.current > 0 ? backoffMsRef.current : 1200;
       flushTimerRef.current = setTimeout(() => {
         flushTimerRef.current = null;
         void flushPendingTaps();
-      }, 150);
+      }, delay);
     },
     [flushPendingTaps]
   );
 
-  const fetchState = useCallback(async () => {
-    if (!userIdRef.current) return;
-    try {
-      const response = await fetch(
-        `/api/state?userId=${encodeURIComponent(userIdRef.current)}`,
-        { cache: "no-store" }
-      );
-      if (!response.ok) throw new Error("State fetch failed");
-      const data = (await response.json()) as ApiState;
-      applyServerState(data);
-    } catch {
-      setIsOnline(false);
-    }
-  }, [applyServerState]);
+  const fetchState = useCallback(
+    async (withUserId = false) => {
+      if (withUserId && !userIdRef.current) return;
+      try {
+        const url = withUserId
+          ? `/api/state?userId=${encodeURIComponent(userIdRef.current)}`
+          : "/api/state";
+        const response = await fetch(url, { cache: withUserId ? "no-store" : "default" });
+        if (!response.ok) throw new Error("State fetch failed");
+        const data = (await response.json()) as ApiState;
+        applyServerState(data, withUserId);
+      } catch {
+        setIsOnline(false);
+      }
+    },
+    [applyServerState]
+  );
 
   const sendHeartbeat = useCallback(async () => {
     if (!userIdRef.current || personalCountRef.current <= 0) return;
@@ -259,48 +270,73 @@ export default function TasbihApp() {
       if (pendingTapsRef.current > 0) {
         await flushPendingTaps();
       }
-      await fetchState();
+      await fetchState(true);
       if (personalCountRef.current > 0) {
         await sendHeartbeat();
       }
     })();
 
+    // Poll CDN-cached global /api/state every 5s (scales cleanly to 100+ users)
     const pollInterval = setInterval(() => {
       if (document.visibilityState === "visible") {
         if (pendingTapsRef.current > 0) {
           void flushPendingTaps();
-        } else {
-          void fetchState();
+        } else if (Date.now() - lastTapSyncAtRef.current > 4000) {
+          void fetchState(false);
         }
       }
-    }, 2500);
+    }, 5000);
 
+    // Send heartbeat every 60s only if user hasn't tapped recently
     const heartbeatInterval = setInterval(() => {
-      if (document.visibilityState === "visible" && personalCountRef.current > 0) {
+      if (
+        document.visibilityState === "visible" &&
+        personalCountRef.current > 0 &&
+        Date.now() - lastTapSyncAtRef.current > 45000
+      ) {
         void sendHeartbeat();
       }
-    }, 25000);
+    }, 60000);
 
     const onOnline = () => {
       setIsOnline(true);
+      backoffMsRef.current = 0;
       if (pendingTapsRef.current > 0) {
         void flushPendingTaps();
       } else {
-        void fetchState();
+        void fetchState(false);
+      }
+    };
+
+    const flushOnLeave = () => {
+      if (pendingTapsRef.current > 0 && userIdRef.current) {
+        const batch = Math.min(50, pendingTapsRef.current);
+        const payload = JSON.stringify({ userId: userIdRef.current, count: batch });
+        if (typeof navigator !== "undefined" && navigator.sendBeacon) {
+          const blob = new Blob([payload], { type: "application/json" });
+          const sent = navigator.sendBeacon("/api/tap", blob);
+          if (sent) {
+            pendingTapsRef.current = Math.max(0, pendingTapsRef.current - batch);
+            writeStoredInt(STORAGE_KEYS.pendingTaps, pendingTapsRef.current);
+          }
+        }
       }
     };
 
     const onVisibility = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "hidden") {
+        flushOnLeave();
+      } else if (document.visibilityState === "visible") {
         if (pendingTapsRef.current > 0) {
           void flushPendingTaps();
         } else {
-          void fetchState();
+          void fetchState(false);
         }
       }
     };
 
     window.addEventListener("online", onOnline);
+    window.addEventListener("pagehide", flushOnLeave);
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
@@ -308,6 +344,7 @@ export default function TasbihApp() {
       clearInterval(heartbeatInterval);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("pagehide", flushOnLeave);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [fetchState, flushPendingTaps, sendHeartbeat]);
@@ -348,8 +385,8 @@ export default function TasbihApp() {
       setFloats((prev) => prev.filter((item) => item !== id));
     }, 650);
 
-    // Flush immediately if first pending tap, otherwise batch rapid clicks cleanly
-    scheduleFlush(nextPending === 1 && !flushingRef.current);
+    // Batch rapid taps over 1.2s to keep API usage tiny for 100+ concurrent users
+    scheduleFlush(false);
   }, [hapticEnabled, scheduleFlush]);
 
   // Allow desktop office users to press Spacebar to count tasbih

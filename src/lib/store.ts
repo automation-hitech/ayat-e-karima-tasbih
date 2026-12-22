@@ -12,7 +12,7 @@ export interface TasbihState {
   serverTime: number;
 }
 
-const ACTIVE_WINDOW_MS = 120_000; // 2 minutes of recent tap/heartbeat activity
+const ACTIVE_WINDOW_MS = 180_000; // 3 minutes of recent tap/heartbeat activity
 const TOTAL_KEY = "tasbih:ayat_karima:total";
 const USERS_KEY = "tasbih:ayat_karima:users";
 const ACTIVE_KEY = "tasbih:ayat_karima:active";
