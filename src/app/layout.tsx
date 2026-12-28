@@ -32,7 +32,9 @@ export const metadata: Metadata = {
     type: "website",
     images: [
       {
-        url: "/preview.png",
+        url: `${SITE_URL}/preview.jpg`,
+        secureUrl: `${SITE_URL}/preview.jpg`,
+        type: "image/jpeg",
         width: 1200,
         height: 630,
         alt: "Ayat-e-Karima Live Collective Tasbih — La ilaha illa anta subhanaka inni kuntu minaz-zalimin",
@@ -44,7 +46,7 @@ export const metadata: Metadata = {
     title: "Ayat-e-Karima — Live Collective Tasbih",
     description:
       "Tap together in real time across all offices. Live global count, active reciters, and permanent personal tasbih count.",
-    images: ["/preview.png"],
+    images: [`${SITE_URL}/preview.jpg`],
   },
 };
 
