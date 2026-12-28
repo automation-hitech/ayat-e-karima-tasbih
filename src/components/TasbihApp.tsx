@@ -8,6 +8,7 @@ interface ApiState {
   personalCount: number;
   liveUsers: number;
   totalParticipants: number;
+  resetVersion?: number;
   storage: "redis" | "local-file" | "ephemeral-fallback";
   serverTime: number;
 }
@@ -17,6 +18,7 @@ const STORAGE_KEYS = {
   personalCount: "tasbih_ayat_karima_personal_count",
   pendingTaps: "tasbih_ayat_karima_pending_taps",
   lastGlobalCount: "tasbih_ayat_karima_last_global_count",
+  resetVersion: "tasbih_ayat_karima_reset_version",
   theme: "tasbih_ayat_karima_theme",
   haptic: "tasbih_ayat_karima_haptic",
 } as const;
@@ -110,6 +112,7 @@ export default function TasbihApp() {
   const pendingTapsRef = useRef<number>(0);
   const personalCountRef = useRef<number>(0);
   const totalCountRef = useRef<number>(0);
+  const resetVersionRef = useRef<number>(1);
   const flushingRef = useRef<boolean>(false);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTapSyncAtRef = useRef<number>(0);
@@ -117,8 +120,31 @@ export default function TasbihApp() {
   const floatIdRef = useRef<number>(0);
 
   const applyServerState = useCallback((data: ApiState, includePersonal = true) => {
+    const serverResetVersion = Math.max(1, data.resetVersion ?? 1);
+
+    // If an admin triggered a global reset, sync everyone cleanly to the new epoch
+    if (serverResetVersion > resetVersionRef.current) {
+      resetVersionRef.current = serverResetVersion;
+      pendingTapsRef.current = 0;
+      personalCountRef.current = includePersonal ? data.personalCount : 0;
+      totalCountRef.current = data.totalCount;
+
+      writeStoredInt(STORAGE_KEYS.resetVersion, serverResetVersion);
+      writeStoredInt(STORAGE_KEYS.pendingTaps, 0);
+      writeStoredInt(STORAGE_KEYS.personalCount, personalCountRef.current);
+      writeStoredInt(STORAGE_KEYS.lastGlobalCount, totalCountRef.current);
+
+      setPersonalCount(personalCountRef.current);
+      setTotalCount(totalCountRef.current);
+      setLiveUsers(data.liveUsers);
+      setTotalParticipants(data.totalParticipants);
+      setStorageMode(data.storage);
+      setIsOnline(true);
+      return;
+    }
+
     const pending = pendingTapsRef.current;
-    // Never allow counts to regress or reset to zero
+    // Normal mode: never allow counts to regress or reset to zero on refresh
     const nextPersonal = includePersonal
       ? Math.max(personalCountRef.current, data.personalCount + pending)
       : personalCountRef.current;
@@ -238,10 +264,12 @@ export default function TasbihApp() {
     const savedPersonal = readStoredInt(STORAGE_KEYS.personalCount);
     const savedPending = readStoredInt(STORAGE_KEYS.pendingTaps);
     const savedGlobal = readStoredInt(STORAGE_KEYS.lastGlobalCount);
+    const savedResetVersion = Math.max(1, readStoredInt(STORAGE_KEYS.resetVersion));
 
     personalCountRef.current = savedPersonal;
     pendingTapsRef.current = savedPending;
     totalCountRef.current = Math.max(savedGlobal, savedPersonal);
+    resetVersionRef.current = savedResetVersion;
 
     setPersonalCount(savedPersonal);
     setTotalCount(Math.max(savedGlobal, savedPersonal));

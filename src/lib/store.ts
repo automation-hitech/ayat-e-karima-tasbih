@@ -8,6 +8,7 @@ export interface TasbihState {
   personalCount: number;
   liveUsers: number;
   totalParticipants: number;
+  resetVersion: number;
   storage: StorageMode;
   serverTime: number;
 }
@@ -16,6 +17,7 @@ const ACTIVE_WINDOW_MS = 180_000; // 3 minutes of recent tap/heartbeat activity
 const TOTAL_KEY = "tasbih:ayat_karima:total";
 const USERS_KEY = "tasbih:ayat_karima:users";
 const ACTIVE_KEY = "tasbih:ayat_karima:active";
+const RESET_VERSION_KEY = "tasbih:ayat_karima:reset_version";
 
 const USER_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 
@@ -75,6 +77,7 @@ async function redisPipeline(commands: (string | number)[][]): Promise<unknown[]
 
 interface LocalStoreData {
   totalCount: number;
+  resetVersion: number;
   users: Record<string, number>;
   activeUsers: Record<string, number>;
 }
@@ -93,7 +96,7 @@ function getLocalRuntime(): LocalStoreRuntime {
   if (!globalForStore.__tasbihLocalStore) {
     globalForStore.__tasbihLocalStore = {
       loaded: false,
-      data: { totalCount: 0, users: {}, activeUsers: {} },
+      data: { totalCount: 0, resetVersion: 1, users: {}, activeUsers: {} },
       queue: Promise.resolve(),
     };
   }
@@ -118,6 +121,10 @@ async function ensureLocalLoaded(runtime: LocalStoreRuntime): Promise<void> {
         typeof parsed.totalCount === "number" && Number.isFinite(parsed.totalCount)
           ? Math.max(0, Math.floor(parsed.totalCount))
           : 0,
+      resetVersion:
+        typeof parsed.resetVersion === "number" && Number.isFinite(parsed.resetVersion)
+          ? Math.max(1, Math.floor(parsed.resetVersion))
+          : 1,
       users:
         parsed.users && typeof parsed.users === "object" ? { ...parsed.users } : {},
       activeUsers:
@@ -126,7 +133,7 @@ async function ensureLocalLoaded(runtime: LocalStoreRuntime): Promise<void> {
           : {},
     };
   } catch {
-    runtime.data = { totalCount: 0, users: {}, activeUsers: {} };
+    runtime.data = { totalCount: 0, resetVersion: 1, users: {}, activeUsers: {} };
   }
   runtime.loaded = true;
 }
@@ -176,6 +183,7 @@ export async function getTasbihState(userId?: string): Promise<TasbihState> {
       ["ZREMRANGEBYSCORE", ACTIVE_KEY, "-inf", cutoff],
       ["ZCARD", ACTIVE_KEY],
       ["HLEN", USERS_KEY],
+      ["GET", RESET_VERSION_KEY],
     ];
     if (userId && isValidUserId(userId)) {
       commands.push(["HGET", USERS_KEY, userId]);
@@ -185,14 +193,16 @@ export async function getTasbihState(userId?: string): Promise<TasbihState> {
     const totalCount = Number(results[0] ?? 0) || 0;
     const liveUsers = Number(results[2] ?? 0) || 0;
     const totalParticipants = Number(results[3] ?? 0) || 0;
+    const resetVersion = Math.max(1, Number(results[4] ?? 1) || 1);
     const personalCount =
-      userId && isValidUserId(userId) ? Number(results[4] ?? 0) || 0 : 0;
+      userId && isValidUserId(userId) ? Number(results[5] ?? 0) || 0 : 0;
 
     return {
       totalCount,
       personalCount,
       liveUsers,
       totalParticipants,
+      resetVersion,
       storage,
       serverTime: now,
     };
@@ -210,6 +220,7 @@ export async function getTasbihState(userId?: string): Promise<TasbihState> {
       personalCount,
       liveUsers,
       totalParticipants,
+      resetVersion: runtime.data.resetVersion,
       storage,
       serverTime: now,
     };
@@ -233,6 +244,7 @@ export async function recordTasbihTap(
       ["ZREMRANGEBYSCORE", ACTIVE_KEY, "-inf", cutoff],
       ["ZCARD", ACTIVE_KEY],
       ["HLEN", USERS_KEY],
+      ["GET", RESET_VERSION_KEY],
     ]);
 
     return {
@@ -240,6 +252,7 @@ export async function recordTasbihTap(
       personalCount: Number(results[1] ?? 0) || 0,
       liveUsers: Number(results[4] ?? 0) || 0,
       totalParticipants: Number(results[5] ?? 0) || 0,
+      resetVersion: Math.max(1, Number(results[6] ?? 1) || 1),
       storage,
       serverTime: now,
     };
@@ -258,6 +271,7 @@ export async function recordTasbihTap(
       personalCount: runtime.data.users[userId],
       liveUsers,
       totalParticipants: Object.keys(runtime.data.users).length,
+      resetVersion: runtime.data.resetVersion,
       storage,
       serverTime: now,
     };
@@ -270,7 +284,6 @@ export async function recordHeartbeat(userId: string): Promise<TasbihState> {
   const storage = getStorageMode();
 
   if (storage === "redis") {
-    // Only keep users in active set who have tapped at least once
     const existing = await redisPipeline([["HGET", USERS_KEY, userId]]);
     const personalCount = Number(existing[0] ?? 0) || 0;
 
@@ -282,7 +295,8 @@ export async function recordHeartbeat(userId: string): Promise<TasbihState> {
       ["ZREMRANGEBYSCORE", ACTIVE_KEY, "-inf", cutoff],
       ["ZCARD", ACTIVE_KEY],
       ["GET", TOTAL_KEY],
-      ["HLEN", USERS_KEY]
+      ["HLEN", USERS_KEY],
+      ["GET", RESET_VERSION_KEY]
     );
 
     const results = await redisPipeline(commands);
@@ -293,6 +307,7 @@ export async function recordHeartbeat(userId: string): Promise<TasbihState> {
       personalCount,
       liveUsers: Number(results[offset + 1] ?? 0) || 0,
       totalParticipants: Number(results[offset + 3] ?? 0) || 0,
+      resetVersion: Math.max(1, Number(results[offset + 4] ?? 1) || 1),
       storage,
       serverTime: now,
     };
@@ -314,6 +329,98 @@ export async function recordHeartbeat(userId: string): Promise<TasbihState> {
       personalCount,
       liveUsers,
       totalParticipants: Object.keys(runtime.data.users).length,
+      resetVersion: runtime.data.resetVersion,
+      storage,
+      serverTime: now,
+    };
+  });
+}
+
+// --- Admin Operations ---
+
+export async function adminBulkAdd(amount: number): Promise<TasbihState> {
+  const safeAmount = Math.max(1, Math.min(1_000_000, Math.floor(amount)));
+  const now = Date.now();
+  const cutoff = now - ACTIVE_WINDOW_MS;
+  const storage = getStorageMode();
+
+  if (storage === "redis") {
+    const results = await redisPipeline([
+      ["INCRBY", TOTAL_KEY, safeAmount],
+      ["ZREMRANGEBYSCORE", ACTIVE_KEY, "-inf", cutoff],
+      ["ZCARD", ACTIVE_KEY],
+      ["HLEN", USERS_KEY],
+      ["GET", RESET_VERSION_KEY],
+    ]);
+
+    return {
+      totalCount: Number(results[0] ?? 0) || 0,
+      personalCount: 0,
+      liveUsers: Number(results[2] ?? 0) || 0,
+      totalParticipants: Number(results[3] ?? 0) || 0,
+      resetVersion: Math.max(1, Number(results[4] ?? 1) || 1),
+      storage,
+      serverTime: now,
+    };
+  }
+
+  return runSerialized(async (runtime) => {
+    await ensureLocalLoaded(runtime);
+    runtime.data.totalCount += safeAmount;
+    const liveUsers = pruneActiveLocal(runtime.data, now);
+    await persistLocalData(runtime.data);
+
+    return {
+      totalCount: runtime.data.totalCount,
+      personalCount: 0,
+      liveUsers,
+      totalParticipants: Object.keys(runtime.data.users).length,
+      resetVersion: runtime.data.resetVersion,
+      storage,
+      serverTime: now,
+    };
+  });
+}
+
+export async function adminResetAll(): Promise<TasbihState> {
+  const now = Date.now();
+  const storage = getStorageMode();
+
+  if (storage === "redis") {
+    const results = await redisPipeline([
+      ["SET", TOTAL_KEY, 0],
+      ["DEL", USERS_KEY],
+      ["DEL", ACTIVE_KEY],
+      ["INCR", RESET_VERSION_KEY],
+    ]);
+
+    const nextResetVersion = Math.max(2, Number(results[3] ?? 2) || 2);
+
+    return {
+      totalCount: 0,
+      personalCount: 0,
+      liveUsers: 0,
+      totalParticipants: 0,
+      resetVersion: nextResetVersion,
+      storage,
+      serverTime: now,
+    };
+  }
+
+  return runSerialized(async (runtime) => {
+    await ensureLocalLoaded(runtime);
+    runtime.data.totalCount = 0;
+    runtime.data.users = {};
+    runtime.data.activeUsers = {};
+    runtime.data.resetVersion = (runtime.data.resetVersion || 1) + 1;
+    await persistLocalData(runtime.data);
+
+    return {
+      totalCount: 0,
+      personalCount: 0,
+      liveUsers: 0,
+      totalParticipants: 0,
+      resetVersion: runtime.data.resetVersion,
       storage,
       serverTime: now,
     };
