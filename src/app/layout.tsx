@@ -16,10 +16,36 @@ const jakarta = Plus_Jakarta_Sans({
   display: "swap",
 });
 
+const SITE_URL = "https://ayat-e-karima-tasbih.vercel.app";
+
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
   title: "Ayat-e-Karima Live Tasbih",
   description:
-    "Live collaborative Ayat-e-Karima (La ilaha illa anta subhanaka inni kuntu minaz-zalimin) Tasbih counter with real-time global count, live users, and persistent personal count.",
+    "Join together in reciting La ilaha illa anta subhanaka inni kuntu minaz-zalimin — live collective tasbih counter across all offices & devices.",
+  openGraph: {
+    title: "Ayat-e-Karima — Live Collective Tasbih",
+    description:
+      "Tap together in real time across all offices. Live global count, active reciters, and permanent personal tasbih count.",
+    url: SITE_URL,
+    siteName: "Ayat-e-Karima Live Tasbih",
+    type: "website",
+    images: [
+      {
+        url: "/preview.png",
+        width: 1200,
+        height: 630,
+        alt: "Ayat-e-Karima Live Collective Tasbih — La ilaha illa anta subhanaka inni kuntu minaz-zalimin",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Ayat-e-Karima — Live Collective Tasbih",
+    description:
+      "Tap together in real time across all offices. Live global count, active reciters, and permanent personal tasbih count.",
+    images: ["/preview.png"],
+  },
 };
 
 export const viewport: Viewport = {
